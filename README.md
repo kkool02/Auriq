@@ -1,6 +1,6 @@
 # Auriq
 
-**Live Interactive App:** [https://streamlit.app](https://streamlit.app)
+**Live Interactive App:** [https://auriq-ai.streamlit.app](https://auriq-ai.streamlit.app)
 
 **Auriq** is an AI-powered adaptive hearing and speech-clarity research prototype. It provides an immediate synthetic speech-in-noise demonstration, an upload path for WAV files, an interactive audiogram-shaped DSP lab, and a simple service-scale scenario model.
 
