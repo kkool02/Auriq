@@ -109,12 +109,33 @@ def synthesize_demo(duration: float = 8.0, sr: int = 16000, environment: str = "
     return (mixture / scale).astype(np.float32), (clean / scale).astype(np.float32), (noise / scale).astype(np.float32), sr
 
 
+def mix_with_environment(clean_voice: np.ndarray, sr: int, environment: str = "Crowded Cafe",
+                         target_snr_db: float | None = None, seed: int = 97):
+    """Create a repeatable noisy test from a real, clean microphone phrase."""
+    clean = np.asarray(clean_voice, dtype=np.float32)
+    if clean.ndim > 1:
+        clean = clean.mean(axis=1)
+    if not len(clean) or np.max(np.abs(clean)) < 1e-8:
+        raise ValueError("The clean voice recording is empty or silent.")
+    clean = clean / max(float(np.max(np.abs(clean))), 1.0)
+    noise = _babble(len(clean) / sr, sr, seed, classroom=(environment == "Classroom"))[:len(clean)]
+    snr_db = ENVIRONMENTS.get(environment, ENVIRONMENTS["Crowded Cafe"])["noise_db"] if target_snr_db is None else float(target_snr_db)
+    speech_rms = np.sqrt(np.mean(clean**2) + 1e-12)
+    noise *= speech_rms / (10 ** (snr_db / 20))
+    scale = max(1.0, float(np.max(np.abs(clean + noise))) / .98)
+    clean, noise = clean / scale, noise / scale
+    return (clean + noise).astype(np.float32), clean.astype(np.float32), noise.astype(np.float32)
+
+
 def decode_wav(data: bytes) -> tuple[np.ndarray, int]:
     """Decode an uploaded WAV and return normalized mono float32 audio."""
     sr, audio = wavfile.read(BytesIO(data))
     if audio.ndim == 2:
         audio = audio.astype(np.float64).mean(axis=1)
-    if np.issubdtype(audio.dtype, np.integer):
+    if np.issubdtype(audio.dtype, np.unsignedinteger):
+        midpoint = (np.iinfo(audio.dtype).max + 1) / 2
+        audio = (audio.astype(np.float64) - midpoint) / midpoint
+    elif np.issubdtype(audio.dtype, np.integer):
         info = np.iinfo(audio.dtype)
         audio = audio.astype(np.float64) / max(abs(info.min), info.max)
     else:
@@ -192,17 +213,23 @@ def _train_frame_classifier() -> Any:
 _CLASSIFIER = None
 
 
-def classify_frames(x: np.ndarray, sr: int) -> dict[str, np.ndarray]:
-    """Return per-frame speech and consonant probabilities from the trained sklearn model."""
+def get_frame_classifier() -> Any:
+    """Return the process-wide trained frame classifier, fitting it once on first use."""
     global _CLASSIFIER
     if _CLASSIFIER is None:
         _CLASSIFIER = _train_frame_classifier()
+    return _CLASSIFIER
+
+
+def classify_frames(x: np.ndarray, sr: int, classifier: Any | None = None) -> dict[str, np.ndarray]:
+    """Return per-frame speech and consonant probabilities from the trained sklearn model."""
+    classifier = classifier or get_frame_classifier()
     classifier_audio = np.asarray(x)
     if sr != 16000:
         classifier_audio = signal.resample_poly(classifier_audio, 16000, sr)
     features = acoustic_features(classifier_audio, 16000)
-    probs = _CLASSIFIER.predict_proba(features)
-    classes = list(_CLASSIFIER.classes_)
+    probs = classifier.predict_proba(features)
+    classes = list(classifier.classes_)
     speech = probs[:, classes.index(1)] + probs[:, classes.index(2)]
     consonant = probs[:, classes.index(2)]
     return {"features": features, "speech_probability": speech, "consonant_probability": consonant}
@@ -237,6 +264,7 @@ def _band_snr(clean: np.ndarray, noise: np.ndarray, sr: int) -> tuple[float, flo
 
 @dataclass
 class ProcessingResult:
+    input_signal: np.ndarray
     output: np.ndarray
     sample_rate: int
     frames: dict[str, np.ndarray]
@@ -272,10 +300,56 @@ def _sii_estimate(clean: np.ndarray, noise: np.ndarray, sr: int, thresholds: np.
     return float(np.dot(weights, avail) * 100)
 
 
+def simulate_hearing_loss(audio: np.ndarray, sr: int, thresholds_db_hl: list[float] | np.ndarray) -> np.ndarray:
+    """Apply a smooth, intentionally audible audiogram-shaped attenuation for demos."""
+    x = np.asarray(audio, dtype=np.float32)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    thresholds = np.clip(np.asarray(thresholds_db_hl, dtype=float), 0, 80)
+    if thresholds.shape != (6,):
+        raise ValueError("Provide six hearing thresholds at 250 Hz through 8 kHz.")
+    if not np.any(thresholds):
+        return x.copy()
+    n_fft = 2048 if sr >= 24000 else 1024
+    hop = n_fft // 4
+    freqs, _, spectrum = signal.stft(x, fs=sr, nperseg=n_fft, noverlap=n_fft-hop, boundary="zeros")
+    # Map threshold values to comfortable playback attenuation, with extra high-frequency loss.
+    attenuation = np.interp(thresholds, [0, 20, 40, 60, 80], [0, 2, 7, 18, 30])
+    attenuation *= np.array([.62, .72, .86, 1.0, 1.08, .96])
+    curve_db = np.interp(np.log2(np.maximum(freqs, AUDIOGRAM_HZ[0])), np.log2(AUDIOGRAM_HZ), attenuation)
+    curve_db[freqs < 150] *= .3
+    _, simulated = signal.istft(spectrum * (10 ** (-curve_db / 20))[:, None], fs=sr,
+                                nperseg=n_fft, noverlap=n_fft-hop, input_onesided=True, boundary=True)
+    return simulated[:len(x)].astype(np.float32)
+
+
+def _syllabic_gain(power: np.ndarray, freqs: np.ndarray, speech_p: np.ndarray,
+                   consonant_p: np.ndarray, sr: int, hop: int) -> np.ndarray:
+    """Apply frame-varying compression, with extra 2–5 kHz consonant makeup gain."""
+    gain = np.ones_like(power)
+    smooth_frames = max(3, int(round(.09 * sr / hop)) | 1)
+    bands = [(160, 500, -34, 3), (500, 1000, -34, 3), (1000, 2000, -35, 4),
+             (2000, 5000, -37, 7), (5000, sr * .45, -39, 4)]
+    for lo, hi, target_db, max_gain_db in bands:
+        bins = (freqs >= lo) & (freqs < hi)
+        if not np.any(bins):
+            continue
+        envelope = np.sqrt(np.mean(power[bins], axis=0) + 1e-12)
+        envelope = median_filter(envelope, size=smooth_frames, mode="nearest")
+        level_db = 20 * np.log10(envelope + 1e-8)
+        makeup_db = np.clip((target_db - level_db) * .48, 0, max_gain_db)
+        makeup_db *= np.clip((speech_p - .12) / .58, 0, 1)
+        if lo == 2000:
+            makeup_db += 2.0 * np.clip(consonant_p, 0, 1)
+        gain[bins] = 10 ** (makeup_db[None, :] / 20)
+    return gain
+
+
 def process_audio(audio: np.ndarray, sr: int, thresholds_db_hl: list[float] | np.ndarray,
-                  aggressiveness: float = 0.55, environment: str = "Crowded Cafe",
-                  clean_reference: np.ndarray | None = None, noise_reference: np.ndarray | None = None) -> ProcessingResult:
-    """Apply ML-guided spectral gating and audiogram-shaped half-gain compression."""
+                  aggressiveness: float = 0.75, environment: str = "Crowded Cafe",
+                  clean_reference: np.ndarray | None = None, noise_reference: np.ndarray | None = None,
+                  simulate_user_hearing_loss: bool = False, classifier: Any | None = None) -> ProcessingResult:
+    """Apply optional hearing-loss simulation and ML-guided multi-band Wiener enhancement."""
     x = np.asarray(audio, dtype=np.float32)
     if x.ndim > 1:
         x = x.mean(axis=1)
@@ -284,46 +358,51 @@ def process_audio(audio: np.ndarray, sr: int, thresholds_db_hl: list[float] | np
     thresholds = np.clip(np.asarray(thresholds_db_hl, dtype=float), 0, 80)
     if thresholds.shape != (6,):
         raise ValueError("Provide six hearing thresholds at 250 Hz through 8 kHz.")
+    if simulate_user_hearing_loss:
+        x = simulate_hearing_loss(x, sr, thresholds)
+        if clean_reference is not None:
+            clean_reference = simulate_hearing_loss(clean_reference, sr, thresholds)
+        if noise_reference is not None:
+            noise_reference = simulate_hearing_loss(noise_reference, sr, thresholds)
     peak = float(np.max(np.abs(x))) if x.size else 0
     if peak < 1e-10:
         raise ValueError("Audio is empty or silent.")
     x = x / max(peak, 1.0)
-    frame_len = max(512, int(round(sr * .032)))
-    frame_len = min(frame_len, 2048)
+    frame_len = min(2048, max(512, int(round(sr * .032))))
     hop = frame_len // 2
     win = signal.windows.hann(frame_len, sym=False)
-    _, _, Z = signal.stft(x, fs=sr, window=win, nperseg=frame_len, noverlap=frame_len-hop, nfft=frame_len, boundary="zeros", padded=True)
+    _, _, Z = signal.stft(x, fs=sr, window=win, nperseg=frame_len, noverlap=frame_len-hop,
+                          nfft=frame_len, boundary="zeros", padded=True)
     freqs = np.fft.rfftfreq(frame_len, 1 / sr)
-    model_out = classify_frames(x, sr)
+    model_out = classify_frames(x, sr, classifier=classifier)
     frame_times = np.arange(Z.shape[1]) * hop / sr
-    # Interpolate model probabilities from its standard 32 ms frame spacing to STFT frames.
     model_times = np.arange(len(model_out["speech_probability"])) * 256 / 16000
     speech_p = np.interp(frame_times, model_times, model_out["speech_probability"], left=0, right=0)
     consonant_p = np.interp(frame_times, model_times, model_out["consonant_probability"], left=0, right=0)
     power = np.abs(Z) ** 2
-    # Estimate stationary noise from low speech-probability frames; median fallback handles all-speech clips.
     noise_frames = power[:, speech_p < .45]
     if noise_frames.shape[1] < 2:
-        noise_frames = power
-    noise_floor = median_filter(np.median(noise_frames, axis=1), size=5)
+        energy = np.mean(power, axis=0)
+        noise_frames = power[:, energy <= np.quantile(energy, .2)]
+    noise_floor = median_filter(np.percentile(noise_frames, 35, axis=1), size=7)
+    noise_floor = np.maximum(noise_floor, np.percentile(power, 18, axis=1) * .35)
     ratio = power / (noise_floor[:, None] + 1e-12)
-    strength = np.clip(aggressiveness, 0, 1)
-    # Soft spectral floor with ML speech protection; attenuate uncertain/noise frames more strongly.
-    local_gate = 1 - strength * np.clip((1 - noise_floor[:, None] / (power + 1e-12)), 0, .93)
-    gate = np.clip(local_gate, .10, 1.0)
-    frame_protect = .18 + .82 * speech_p
-    gate = 1 - (1 - gate) * frame_protect[None, :]
-    gate *= np.clip(0.25 + 0.75 * np.minimum(ratio / 4, 1), .25, 1)
+    strength = float(np.clip(aggressiveness, 0, 1))
+    # Stronger subtraction below 2 kHz and above 5 kHz; preserve the 2–5 kHz consonant band.
+    alpha = np.interp(freqs, [0, 500, 2000, 5000, sr*.45], [2.5, 3.1, 2.9, 1.65, 2.3]) * (.55 + 1.25*strength)
+    floor = .008 + .035 * (1-strength)
+    subtracted = np.maximum(power - alpha[:, None]*noise_floor[:, None], floor*noise_floor[:, None])
+    wiener = np.sqrt(np.clip(subtracted/(power+1e-12), floor, 1))
+    wiener *= np.sqrt(np.clip(ratio/(ratio+1), .02, 1))
+    speech_protect = .90 * np.clip(speech_p, 0, 1)
+    wiener = np.clip(wiener + (1-wiener)*speech_protect[None, :], .025, 1)
     audiogram_gain = _band_prescription(freqs, thresholds)
-    # Gentle compression above input level: high gain is reserved for softer bins.
-    magnitude = np.abs(Z)
-    level_db = 20 * np.log10(magnitude + 1e-7)
-    compression = np.clip(1 - np.maximum(level_db + 22, 0) / 105, .58, 1)
-    Y = Z * gate * audiogram_gain[:, None] * compression
-    _, output = signal.istft(Y, fs=sr, window=win, nperseg=frame_len, noverlap=frame_len-hop, nfft=frame_len, input_onesided=True, boundary=True)
+    dynamic_gain = _syllabic_gain(power, freqs, speech_p, consonant_p, sr, hop)
+    Y = Z * wiener * audiogram_gain[:, None] * dynamic_gain
+    _, output = signal.istft(Y, fs=sr, window=win, nperseg=frame_len, noverlap=frame_len-hop,
+                             nfft=frame_len, input_onesided=True, boundary=True)
     output = output[:len(x)]
-    output = (output / max(np.max(np.abs(output)), 1e-8) * min(0.98, max(np.max(np.abs(x)), .6))).astype(np.float32)
-    # Measured SNR when references are known; otherwise estimate speech/noise components via frame activity.
+    output = (0.98 * np.tanh(output / .98)).astype(np.float32)
     estimated = clean_reference is None or noise_reference is None
     if not estimated:
         clean = np.asarray(clean_reference, dtype=float)[:len(x)] / max(peak, 1.0)
@@ -334,43 +413,34 @@ def process_audio(audio: np.ndarray, sr: int, thresholds_db_hl: list[float] | np
         active = np.zeros(len(x), dtype=bool)
         for i, p in enumerate(speech_p):
             if p > .5:
-                active[i * hop:min(len(x), i * hop + frame_len)] = True
-        if active.sum() < len(x) * .05:
+                active[i*hop:min(len(x), i*hop+frame_len)] = True
+        if active.sum() < len(x)*.05:
             active[:] = True
-        # Frame separation is a proxy; report as estimated in UI and CSV.
-        clean = x * active
-        noise = x * (~active)
+        clean, noise = x*active, x*(~active)
         if np.mean(noise**2) < 1e-8:
-            noise = x - signal.sosfilt(signal.butter(2, 500, btype="lowpass", fs=sr, output="sos"), x)
-    in_snr, consonant_snr = _band_snr(clean, noise, sr)
-    # Output's speech/noise ratio is evaluated with the same linear processing operator.
-    # Apply the approximate gain/gate to references using separate STFTs for fair metric comparison.
-    linear_mask = gate * audiogram_gain[:, None] * compression
-    if not estimated:
-        def apply_mask(reference: np.ndarray) -> np.ndarray:
-            _, _, ref_spec = signal.stft(reference, fs=sr, window=win, nperseg=frame_len, noverlap=frame_len-hop,
-                                         nfft=frame_len, boundary="zeros", padded=True)
-            ref_spec = ref_spec[:, :linear_mask.shape[1]]
-            ref_spec = np.pad(ref_spec, ((0, 0), (0, max(0, linear_mask.shape[1]-ref_spec.shape[1]))))
-            _, ref_out = signal.istft(ref_spec * linear_mask, fs=sr, window=win, nperseg=frame_len,
-                                      noverlap=frame_len-hop, nfft=frame_len, input_onesided=True, boundary=True)
-            return ref_out[:len(x)]
-        clean_out, noise_out = apply_mask(clean), apply_mask(noise)
-        out_snr, _ = _band_snr(clean_out, noise_out, sr)
-    else:
-        # For uploads, component references are unavailable; estimate the change from the mask's
-        # frame-weighted speech/noise attenuation and label the metrics as estimated in the UI.
-        speech_mask = float(np.mean(np.mean(linear_mask, axis=0)[speech_p > .5])) if np.any(speech_p > .5) else 0.5
-        noise_mask = float(np.mean(np.mean(linear_mask, axis=0)[speech_p <= .5])) if np.any(speech_p <= .5) else speech_mask
-        estimated_gain_db = float(np.clip(20*np.log10(max(speech_mask, 1e-3) / max(noise_mask, 1e-3)), -5, 12))
-        out_snr = in_snr + estimated_gain_db
+            lowpassed = signal.sosfilt(signal.butter(2, 500, btype="lowpass", fs=sr, output="sos"), x)
+            noise = x-lowpassed
+    in_snr, high_before = _band_snr(clean, noise, sr)
+    linear_mask = wiener * audiogram_gain[:, None] * dynamic_gain
+    def apply_mask(reference: np.ndarray) -> np.ndarray:
+        _, _, ref_spec = signal.stft(reference, fs=sr, window=win, nperseg=frame_len,
+                                     noverlap=frame_len-hop, nfft=frame_len, boundary="zeros", padded=True)
+        ref_spec = ref_spec[:, :linear_mask.shape[1]]
+        ref_spec = np.pad(ref_spec, ((0, 0), (0, max(0, linear_mask.shape[1]-ref_spec.shape[1]))))
+        _, ref_out = signal.istft(ref_spec*linear_mask, fs=sr, window=win, nperseg=frame_len,
+                                  noverlap=frame_len-hop, nfft=frame_len, input_onesided=True, boundary=True)
+        return ref_out[:len(x)]
+    clean_out, noise_out = apply_mask(clean), apply_mask(noise)
+    out_snr, high_after = _band_snr(clean_out, noise_out, sr)
     sii = _sii_estimate(clean, noise, sr, thresholds)
-    hi_before = consonant_snr
-    hi_after = hi_before + max(0, 0.5 * thresholds[4] / 10 + aggressiveness * .35)
-    clarity = float(np.clip((10 ** (hi_after / 10) - 10 ** (hi_before / 10)) / max(10 ** (hi_before / 10), 1e-8) * 100, 0, 250))
-    in_spec = np.mean(np.abs(Z) ** 2, axis=1)
-    out_spec = np.mean(np.abs(Y) ** 2, axis=1)
-    return ProcessingResult(output, sr, {**model_out, "speech_probability": speech_p, "consonant_probability": consonant_p}, freqs, 20*np.log10(audiogram_gain), in_snr, out_snr, sii, clarity, in_spec, out_spec, frame_times, float(np.mean(speech_p > .5) * 100), estimated)
+    clarity = float(np.clip((10**(high_after/10)-10**(high_before/10)) /
+                            max(10**(high_before/10), 1e-8)*100, 0, 500))
+    in_spec = np.mean(np.abs(Z)**2, axis=1)
+    out_spec = np.mean(np.abs(Y)**2, axis=1)
+    return ProcessingResult(x.copy(), output, sr,
+                            {**model_out, "speech_probability": speech_p, "consonant_probability": consonant_p},
+                            freqs, 20*np.log10(audiogram_gain), in_snr, out_snr, sii, clarity,
+                            in_spec, out_spec, frame_times, float(np.mean(speech_p > .5)*100), estimated)
 
 
 def wav_bytes(audio: np.ndarray, sr: int) -> bytes:

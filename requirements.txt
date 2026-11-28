@@ -1,6 +1,8 @@
-streamlit
+streamlit>=1.60.0
 numpy
 scipy
 scikit-learn
-matplotlib
 pandas
+matplotlib
+streamlit-shadcn-ui
+plotly
